@@ -59,6 +59,15 @@ _INSN_WIDTH: Dict[int, int] = {
 }
 
 _RETROFIT = "Lretrofit2/http/"
+# A relative route: "/word" or "/word/segment/...", letters, digits, "-", "_", ".", "{}" only.
+import re
+RE_NETWORK_RELATIVE_PATH = re.compile(r"/[A-Za-z][\w\-]*(?:/[\w\-.{}]+)*/?")
+_FS_ROOTS = {"sdcard", "data", "system", "proc", "dev", "storage", "mnt", "etc", "res", "assets", "vendor", "cache", "sys", "tmp"}
+
+
+def _is_fs_path(s: str) -> bool:
+    """True for file-system paths such as /dev/null or /data/local; judged by the whole first segment."""
+    return s.strip("/").split("/", 1)[0].lower() in _FS_ROOTS
 _HTTP_VERBS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 
 
@@ -75,6 +84,7 @@ class MethodXRef:
     inference_evidence: str = ""
     retrofit: bool = False  # declared by a Retrofit annotation, not inferred
     params: List[Dict[str, str]] = field(default_factory=list)
+    network_paths: List[str] = field(default_factory=list)  # relative paths loaded next to an HTTP client call
 
 
 def _read_uleb128(data: bytes, pos: int) -> Tuple[int, int]:
@@ -139,6 +149,17 @@ def _infer_http_method_from_calls(
     if len(found_verbs) == 1:
         return next(iter(found_verbs)), "; ".join(evidences[:2])
     return None, ""
+
+
+_NETWORK_CALL_MARKERS = (
+    "request$builder;->", "httpurlconnection;->", "httpsurlconnection;->", "lokhttp3/okhttpclient;->newcall",
+    "lorg/apache/http/client/methods/http", "lcom/android/volley/", "ljava/net/url;->openconnection",
+)
+
+
+def _has_network_call(invoked_sigs: List[str]) -> bool:
+    """True if a method calls an HTTP client API (OkHttp, HttpURLConnection, Apache, Volley)."""
+    return any(m in sig.lower() for sig in invoked_sigs for m in _NETWORK_CALL_MARKERS)
 
 
 def _parse_dex_strings_table(data: bytes) -> List[str]:
@@ -238,13 +259,32 @@ class _Annotations:
         return out
 
 
+def _single_string(values: Dict[str, Any]) -> str:
+    """The annotation's path: element ``value``, or its only string element when R8 renamed ``value``."""
+    v = values.get("value")
+    if isinstance(v, str):
+        return v
+    strs = [x for x in values.values() if isinstance(x, str)]
+    return strs[0] if len(strs) == 1 else ""
+
+
 def _retrofit_methods(
-    ann: _Annotations, directory: int, class_dot: str, method_name: Callable[[int], str], dex_source: str
+    ann: _Annotations, directory: int, class_dot: str, method_name: Callable[[int], str], dex_source: str,
+    renamed: Optional[Dict[str, str]] = None,
 ) -> Iterator[MethodXRef]:
-    """Yield a confirmed endpoint for each Retrofit-annotated interface method."""
+    """Yield a confirmed endpoint for each Retrofit-annotated interface method.
+
+    ``renamed`` maps annotation type descriptors that R8 renamed to the verb they stand for
+    (see :func:`find_renamed_retrofit_verbs`).
+    """
+    renamed = renamed or {}
+    verb_types = dict(renamed)
     for m_idx, set_off, param_off in ann.class_methods(directory):
-        verb, path = None, ""
+        verb, path, via = None, "", ""
         for desc, values in ann.read_set(set_off):
+            if desc in verb_types:
+                verb, path, via = verb_types[desc], _single_string(values), f" (renamed type {desc})"
+                continue
             if not desc.startswith(_RETROFIT):
                 continue
             name = desc[len(_RETROFIT) : -1]
@@ -252,26 +292,145 @@ def _retrofit_methods(
                 verb, path = name, values.get("value") or ""
             elif name == "HTTP":
                 verb, path = str(values.get("method") or "").upper() or None, values.get("path") or ""
+        if not verb and verb_types:
+            # A renamed @HTTP(method = "DELETE", path = "...", hasBody = true): Retrofit's parser passes
+            # its elements on without a literal, so it is recognized by its values instead.
+            for desc, values in ann.read_set(set_off):
+                strs = [v for v in values.values() if isinstance(v, str)]
+                verbs = [s for s in strs if s in _HTTP_VERBS]
+                others = [s for s in strs if s not in _HTTP_VERBS]
+                if len(verbs) == 1 and len(others) <= 1 and not desc.startswith(("Ljava/", "Lkotlin/", "Landroid")):
+                    verb, path, via = verbs[0], (others[0] if others else ""), f" (renamed @HTTP type {desc})"
+                    break
         if not verb or not isinstance(path, str):
             continue
-        params = []
+        params, dynamic = [], False
         for desc, values in ann.read_param_sets(param_off):
             kind, val = desc[len(_RETROFIT) : -1], values.get("value")
-            if desc.startswith(_RETROFIT) and isinstance(val, str) and val:
+            if verb_types and not desc.startswith(("Lretrofit2/", "Ljava/", "Lkotlin/", "Landroid")):
+                val = _single_string(values)
+                if val:  # renamed parameter annotation; kind resolved later
+                    params.append({"name": val, "type": "named", "annotation": desc})
+            elif desc == _RETROFIT + "Url;":
+                dynamic = True
+            elif desc.startswith(_RETROFIT) and isinstance(val, str) and val:
                 params.append({"name": val, "type": kind.lower()})
+        evidence = f'Retrofit @{verb}("{path}"){via}'
+        if dynamic:
+            evidence += "; route passed at run time through @Url"
+            params.append({"name": "url", "type": "url"})
         yield MethodXRef(
             class_name=class_dot,
             method_name=method_name(m_idx),
             dex_source=dex_source,
             strings=[path],
             inferred_http_method=verb,
-            inference_evidence=f'Retrofit @{verb}("{path}")',
+            inference_evidence=evidence,
             retrofit=True,
             params=params,
         )
 
 
-def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List[MethodXRef]:
+def _resolve_renamed_params(xrefs: List[MethodXRef]) -> None:
+    """Name the kind of renamed parameter annotations from the data itself.
+
+    A type whose values are, in at least 80% of at least three uses, a ``{placeholder}`` of the
+    route it annotates is ``@Path``. Other renamed types stay ``named``: the parameter name is
+    reported, but whether it is a query, form field or header is not claimed.
+    """
+    uses: Dict[str, List[bool]] = {}
+    for x in xrefs:
+        holders = set(re.findall(r"\{([^}]+)\}", x.strings[0] if x.strings else ""))
+        for p in x.params:
+            if p.get("annotation"):
+                uses.setdefault(p["annotation"], []).append(p["name"] in holders)
+    path_types = {d for d, u in uses.items() if len(u) >= 3 and sum(u) / len(u) >= 0.8}
+    for x in xrefs:
+        for p in x.params:
+            if p.get("annotation") in path_types:
+                p["type"] = "path"
+
+
+def find_renamed_retrofit_verbs(dex_bytes: bytes) -> Dict[str, str]:
+    """Recover which renamed annotation type stands for which HTTP verb.
+
+    Retrofit's request parser tests ``annotation instanceof GET`` and then passes the literal
+    ``"GET"`` on; R8 renames the type but keeps the literal. In the bytecode this is an
+    ``instance-of`` on the annotation type followed, before the next ``instance-of``, by a
+    ``const-string`` holding the verb. A mapping is returned only if one method yields at least
+    three distinct verbs, which identifies the parser and rules out chance pairings.
+    Renamed parameter annotations are resolved afterwards from the data, see
+    :func:`_resolve_renamed_params`.
+    """
+    if len(dex_bytes) < 0x70 or dex_bytes[:4] != b"dex\n":
+        return {}
+    strings = _parse_dex_strings_table(dex_bytes)
+    if not strings or not {"GET", "POST", "DELETE"} <= set(strings):
+        return {}
+    type_size, type_off = struct.unpack_from("<II", dex_bytes, 0x40)
+    cls_size, cls_off = struct.unpack_from("<II", dex_bytes, 0x60)
+
+    def _type(idx: int) -> str:
+        if idx >= type_size:
+            return ""
+        (s_idx,) = struct.unpack_from("<I", dex_bytes, type_off + idx * 4)
+        return strings[s_idx] if s_idx < len(strings) else ""
+
+    best: Dict[str, str] = {}
+    for i in range(cls_size):
+        c_pos = cls_off + i * 32
+        if c_pos + 32 > len(dex_bytes):
+            break
+        class_data_off = struct.unpack_from("<I", dex_bytes, c_pos + 24)[0]
+        if not class_data_off or class_data_off >= len(dex_bytes):
+            continue
+        pos = class_data_off
+        sf, pos = _read_uleb128(dex_bytes, pos)
+        inf, pos = _read_uleb128(dex_bytes, pos)
+        dm, pos = _read_uleb128(dex_bytes, pos)
+        vm, pos = _read_uleb128(dex_bytes, pos)
+        for _ in range(sf + inf):
+            _, pos = _read_uleb128(dex_bytes, pos)
+            _, pos = _read_uleb128(dex_bytes, pos)
+        for _ in range(dm + vm):
+            if pos >= len(dex_bytes):
+                break
+            _, pos = _read_uleb128(dex_bytes, pos)
+            _, pos = _read_uleb128(dex_bytes, pos)
+            code_off, pos = _read_uleb128(dex_bytes, pos)
+            if not code_off or code_off + 16 > len(dex_bytes):
+                continue
+            (n,) = struct.unpack_from("<I", dex_bytes, code_off + 12)
+            start, end = code_off + 16, code_off + 16 + n * 2
+            if n == 0 or end > len(dex_bytes):
+                continue
+            found: Dict[str, str] = {}
+            pending = ""
+            cu = 0
+            while cu < n:
+                bp = start + cu * 2
+                op = dex_bytes[bp]
+                if op == 0x00 and bp + 1 < end and dex_bytes[bp + 1] in (1, 2, 3):
+                    break  # payloads follow the code; nothing of interest after them
+                if op == 0x20 and bp + 4 <= end:  # instance-of vA, vB, type@CCCC
+                    (t_idx,) = struct.unpack_from("<H", dex_bytes, bp + 2)
+                    desc = _type(t_idx)
+                    pending = desc if desc.startswith("L") and not desc.startswith(_RETROFIT) else ""
+                elif op in (0x1A, 0x1B) and pending and bp + 4 <= end:
+                    s_idx = struct.unpack_from("<H" if op == 0x1A else "<I", dex_bytes, bp + 2)[0]
+                    s = strings[s_idx] if s_idx < len(strings) else ""
+                    if s in _HTTP_VERBS and s not in found.values():
+                        found[pending] = s
+                    pending = ""
+                cu += _INSN_WIDTH.get(op, 1)
+            if len(set(found.values())) >= 3 and len(found) > len(best):
+                best = found
+    return best
+
+
+def analyze_dex_xrefs(
+    dex_bytes: bytes, dex_source: str = "classes.dex", renamed: Optional[Dict[str, str]] = None
+) -> List[MethodXRef]:
     """Parse DEX class_defs & code_items to extract method-level string & call cross-references."""
     if len(dex_bytes) < 0x70 or dex_bytes[:4] != b"dex\n":
         return []
@@ -299,7 +458,9 @@ def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List
         return c_desc, m_name
 
     results: List[MethodXRef] = []
-    uses_retrofit = any(s.startswith(_RETROFIT) for s in strings)
+    network_paths: Set[str] = set()
+    renamed = {d: v for d, v in (renamed or {}).items() if d in set(strings)}
+    uses_retrofit = bool(renamed) or any(s.startswith(_RETROFIT) for s in strings)
     annotations = _Annotations(dex_bytes, strings, _get_type)
 
     for i in range(cls_size):
@@ -316,7 +477,7 @@ def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List
         if ann_off and uses_retrofit:
             try:
                 results.extend(
-                    _retrofit_methods(annotations, ann_off, class_dot, lambda m: _get_method_sig(m)[1], dex_source)
+                    _retrofit_methods(annotations, ann_off, class_dot, lambda m: _get_method_sig(m)[1], dex_source, renamed)
                 )
             except (struct.error, IndexError, ValueError) as exc:
                 logger.debug("Bad annotations on %s: %s", class_dot, exc)
@@ -402,6 +563,10 @@ def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List
                     s for s in m_strings
                     if s.startswith(("http://", "https://", "/")) or "/api" in s.lower() or RE_BARE_API_PATH.fullmatch(s)
                 ]
+                if relevant_strings and _has_network_call(m_invokes):
+                    for s in relevant_strings:
+                        if RE_NETWORK_RELATIVE_PATH.fullmatch(s) and not _is_fs_path(s):
+                            network_paths.add(s)
                 if relevant_strings:
                     verb, ev = _infer_http_method_from_calls(m_strings, m_invokes)
                     results.append(
@@ -413,6 +578,7 @@ def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List
                             invoked_methods=m_invokes,
                             inferred_http_method=verb,
                             inference_evidence=ev,
+                            network_paths=sorted(s for s in relevant_strings if s in network_paths),
                         )
                     )
 
@@ -422,6 +588,7 @@ def analyze_dex_xrefs(dex_bytes: bytes, dex_source: str = "classes.dex") -> List
 def extract_apk_xrefs(apk_paths: Iterable[Path]) -> List[MethodXRef]:
     """Extract Dalvik method cross-references across one or more APKs."""
     all_xrefs: List[MethodXRef] = []
+    dexes: List[Tuple[str, bytes]] = []
     for apk_path in apk_paths:
         if not apk_path.exists() or not apk_path.is_file():
             continue
@@ -429,12 +596,27 @@ def extract_apk_xrefs(apk_paths: Iterable[Path]) -> List[MethodXRef]:
             with zipfile.ZipFile(apk_path, "r") as zf:
                 for name in zf.namelist():
                     if name.startswith("classes") and name.endswith(".dex"):
-                        dex_data = read_member(zf, name)
-                        src_label = f"{apk_path.name}:{name}"
-                        try:
-                            all_xrefs.extend(analyze_dex_xrefs(dex_data, dex_source=src_label))
-                        except (struct.error, IndexError) as exc:
-                            logger.warning("Malformed DEX %s: %s", src_label, exc)
+                        dexes.append((f"{apk_path.name}:{name}", read_member(zf, name)))
         except Exception as exc:
             logger.warning("Failed DEX xref analysis on %s: %s", apk_path, exc)
+    # Pass 1: if Retrofit's annotation names were removed by R8, recover them from its parser.
+    renamed: Dict[str, str] = {}
+    if not any(_RETROFIT.encode() + b"GET;" in d for _, d in dexes):
+        for label, data in dexes:
+            try:
+                found = find_renamed_retrofit_verbs(data)
+            except (struct.error, IndexError) as exc:
+                logger.debug("Renamed-annotation search failed on %s: %s", label, exc)
+                continue
+            if len(found) > len(renamed):
+                renamed = found
+        if renamed:
+            logger.info("Recovered %d renamed Retrofit annotation types", len(renamed))
+    for label, data in dexes:
+        try:
+            all_xrefs.extend(analyze_dex_xrefs(data, dex_source=label, renamed=renamed))
+        except (struct.error, IndexError) as exc:
+            logger.warning("Malformed DEX %s: %s", label, exc)
+    if renamed:
+        _resolve_renamed_params([x for x in all_xrefs if x.retrofit])
     return all_xrefs

@@ -296,7 +296,7 @@ def parse_burp_xml(
         if not host and url:
             try:
                 parsed_u = urlparse(url)
-                host = parsed_u.netloc.split(":")[0].lower()
+                host = (parsed_u.hostname or "").lower()
             except Exception as exc:
                 logger.debug("Skipped malformed value: %s", exc)
 

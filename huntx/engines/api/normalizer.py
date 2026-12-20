@@ -50,9 +50,10 @@ _TIMESTAMP_PATTERN = re.compile(
 # Integer ID (pure digits, not version numbers like v1, v2)
 _NUMERIC_ID_PATTERN = re.compile(r"^\d+$")
 
-# Prefixed ID patterns (e.g., usr_12345, ord_abcdef123, acc-9921)
+# Prefixed ID patterns (e.g., ord_abcdef123, usr-4f9a2c71). Since v2.0.0 the suffix must contain a
+# digit, so ordinary words such as change-password or domain_blocks are not rewritten.
 _PREFIXED_ID_PATTERN = re.compile(
-    r"^[a-zA-Z]{2,6}[_-][0-9a-zA-Z]{6,36}$"
+    r"^[a-zA-Z]{2,6}[_-](?=[0-9a-zA-Z]*\d)[0-9a-zA-Z]{6,36}$"
 )
 
 # Version segment pattern (e.g., v1, v2, v1.0, v2beta) - should NOT be normalized

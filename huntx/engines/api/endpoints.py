@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Full URL regex
 _URL_REGEX = re.compile(
-    r"(?i)\b(https?://[a-zA-Z0-9.-]+(?::\d{1,5})?(?:/[^\s\"'<>{}|\^`\\]*)?)",
+    r"(?i)\b(https?://(?:[\w.~%!$&'()*+,;=-]+(?::[\w.~%!$&'()*+,;=-]*)?@)?[a-zA-Z0-9.-]+(?::\d{1,5})?(?:/[^\s\"'<>{}|\^`\\]*)?)",
     re.IGNORECASE,
 )
 
@@ -87,6 +87,44 @@ _SDK_NOISE_PATH_PREFIXES = (
 )
 
 
+def _host(parsed: Any) -> str:
+    """Host of a parsed URL without ``user:password@`` and port."""
+    try:
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return parsed.netloc.rsplit("@", 1)[-1].split(":")[0].lower()
+
+
+# Library identifiers that look like URLs but are not endpoints (v2.0.0)
+_NOISE_RULES = (
+    ("oauth_scope", lambda d, p: d == "www.googleapis.com" and p.startswith("/auth/")),
+    ("vocabulary_term", lambda d, p: d in ("schema.org", "www.schema.org")),
+    ("placeholder", lambda d, p: d in ("localhost", "hostname", "127.0.0.1", "0.0.0.0") and p in ("", "/")),
+)
+# Hosts that serve web pages, documentation or profiles; a root or page path there is a link, not an API.
+_WEB_LINK_HOSTS = (
+    "github.com", "www.github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "developer.android.com",
+    "stackoverflow.com", "youtrack.jetbrains.com", "twitter.com", "x.com", "www.facebook.com", "facebook.com",
+    "www.linkedin.com", "linkedin.com", "medium.com", "plus.google.com", "play.google.com", "goo.gl", "bit.ly",
+    "en.wikipedia.org", "www.youtube.com", "youtube.com", "console.firebase.google.com", "firebase.google.com",
+    "cloud.google.com", "owasp.org", "www.owasp.org", "f-droid.org", "www.paypal.com", "paypal.me", "t.me",
+)
+_API_HINT = re.compile(r"(?:^|/)(?:api|rest|graphql|oauth2?|v\d+(?:\.\d+)?|youtubei)(?:/|$)", re.IGNORECASE)
+
+
+def noise_reason(path: str, domain: str = "") -> str:
+    """Why an endpoint is library noise rather than an API route, or "" if it is not."""
+    d, p = (domain or "").strip().lower(), (path or "").strip()
+    for name, rule in _NOISE_RULES:
+        if rule(d, p):
+            return name
+    if d in _WEB_LINK_HOSTS and not _API_HINT.search(p):
+        return "web_link"
+    if is_sdk_noise_endpoint(p, d):
+        return "sdk_internal"
+    return ""
+
+
 def is_sdk_noise_endpoint(path: str, domain: str = "") -> bool:
     """Return True if endpoint matches known Android/Java SDK internal paths or XML namespaces."""
     d_lower = (domain or "").strip().lower()
@@ -130,7 +168,7 @@ def extract_endpoints_from_urls(
             logger.debug("Skipped malformed value: %s", exc)
             continue
 
-        domain = parsed.netloc.split(":")[0].lower()
+        domain = _host(parsed)
         path = parsed.path or "/"
 
         # Check ignored file extensions
@@ -167,6 +205,8 @@ def extract_endpoints_from_urls(
             "first_seen": now,
             "last_seen": now,
         }
+        if parsed.username or parsed.password:
+            ep["embedded_credentials"] = True
         endpoints.append(normalize_endpoint(ep))
 
     return endpoints
@@ -209,7 +249,7 @@ def extract_endpoints_from_strings(
             url_str = match.group(1)
             try:
                 parsed = urlparse(url_str)
-                domain = parsed.netloc.split(":")[0].lower()
+                domain = _host(parsed)
                 path = parsed.path or "/"
 
                 if any(path.lower().endswith(ext) for ext in _IGNORED_PATH_EXTENSIONS):
@@ -244,6 +284,8 @@ def extract_endpoints_from_strings(
                     "first_seen": now,
                     "last_seen": now,
                 }
+                if parsed.username or parsed.password:
+                    ep["embedded_credentials"] = True
                 endpoints.append(normalize_endpoint(ep))
             except Exception as exc:
                 logger.warning("Skipped unreadable data: %s", exc)
@@ -421,7 +463,7 @@ def extract_endpoints_from_traffic(
                 parsed = urlparse(url)
                 path = parsed.path or "/"
                 if not host:
-                    host = parsed.netloc.split(":")[0].lower()
+                    host = _host(parsed)
             except Exception:
                 path = "/"
 
@@ -491,13 +533,14 @@ def extract_endpoints_from_xrefs(xrefs: Iterable[Dict[str, Any]]) -> List[Dict[s
         params = xr.get("params", [])
         path = parsed.path if parsed.netloc else "/" + parsed.path.lstrip("/")
         endpoints.append(normalize_endpoint({
-            "domain": parsed.netloc.split(":")[0].lower(),
+            "domain": _host(parsed),
             "path": path or "/",
             "method": xr.get("inferred_http_method") or "",
             "method_confidence": "confirmed",
             "query_params": [{"name": k, "type": "query"} for k in query]
             + [{"name": p["name"], "type": "query"} for p in params if p.get("type") == "query"],
             "path_params": [p["name"] for p in params if p.get("type") == "path"],
+            "named_params": [p["name"] for p in params if p.get("type") == "named"],
             "content_type": "",
             "source_file": xr.get("dex_source", ""),
             "source_class": xr.get("class_name", ""),
@@ -505,10 +548,87 @@ def extract_endpoints_from_xrefs(xrefs: Iterable[Dict[str, Any]]) -> List[Dict[s
             "discovery_sources": ["retrofit"],
             "confidence": 0.95,
             "evidence": xr.get("inference_evidence", ""),
+            "dynamic_route": any(p.get("type") == "url" for p in params),
             "first_seen": now,
             "last_seen": now,
         }))
     return endpoints
+
+
+def extract_endpoints_from_network_paths(xrefs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Relative paths that a method loads right next to an HTTP client call (v2.0.0).
+
+    These have no recognized prefix such as ``api`` and were dropped by earlier versions; the
+    HTTP call in the same method is the evidence that they are routes. The verb is the one
+    inferred from that call, if any.
+    """
+    endpoints: List[Dict[str, Any]] = []
+    now = datetime.now(timezone.utc).isoformat()
+    for xr in xrefs:
+        for p in xr.get("network_paths") or []:
+            verb = xr.get("inferred_http_method") or ""
+            endpoints.append(normalize_endpoint({
+                "domain": "",
+                "path": p,
+                "method": verb,
+                "method_confidence": "inferred" if verb else "unknown",
+                "query_params": [],
+                "path_params": [],
+                "content_type": "",
+                "source_file": xr.get("dex_source", ""),
+                "source_class": xr.get("class_name", ""),
+                "source_method": xr.get("method_name", ""),
+                "discovery_sources": ["dex_xref:network_call"],
+                "confidence": 0.65,
+                "evidence": f"{p} loaded with an HTTP client call" + (f"; {xr.get('inference_evidence')}" if verb else ""),
+                "inference_evidence": xr.get("inference_evidence", "") if verb else "",
+                "first_seen": now,
+                "last_seen": now,
+            }))
+    return endpoints
+
+
+def correlate_relative_with_traffic(endpoints: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge a static relative route (no host) into the observed request with the same path (v2.0.0).
+
+    Earlier versions merged only on equal host and path, so a relative route from the bytecode
+    and the request that hits it stayed two records. The merged record keeps the observed host and
+    verb and the static class, method and evidence.
+    """
+    observed: Dict[str, List[Dict[str, Any]]] = {}
+    for ep in endpoints:
+        if ep.get("domain") and any(s.startswith("traffic") for s in ep.get("discovery_sources", [])):
+            observed.setdefault(ep.get("path", "").rstrip("/"), []).append(ep)
+
+    def _targets(path: str) -> List[Dict[str, Any]]:
+        p = path.rstrip("/")
+        if not p:
+            return []
+        hits = list(observed.get(p, []))
+        if not hits:  # observed path may carry a base path, e.g. /v1 + /users
+            hits = [e for k, v in observed.items() if k.endswith(p if p.startswith("/") else "/" + p) for e in v]
+        return hits
+
+    out: List[Dict[str, Any]] = []
+    for ep in endpoints:
+        if ep.get("domain") or any(s.startswith("traffic") for s in ep.get("discovery_sources", [])):
+            out.append(ep)
+            continue
+        hits = _targets(ep.get("path", ""))
+        if ep.get("method"):
+            hits = [h for h in hits if h.get("method") == ep["method"]] or hits
+        if not hits:
+            out.append(ep)
+            continue
+        for h in hits:
+            for s in ep.get("discovery_sources", []):
+                if s not in h["discovery_sources"]:
+                    h["discovery_sources"].append(s)
+            if not h.get("source_class") and ep.get("source_class"):
+                h["source_class"], h["source_method"] = ep["source_class"], ep.get("source_method", "")
+            h["correlated_static_evidence"] = ep.get("evidence", "")
+            h["correlation"] = "static relative path matched observed request"
+    return out
 
 
 def match_xref(ep: Dict[str, Any], xref_strings: List[Tuple[str, Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
@@ -527,6 +647,8 @@ def match_xref(ep: Dict[str, Any], xref_strings: List[Tuple[str, Dict[str, Any]]
         if dom:
             if bare.endswith(path) and f"//{dom}" in bare:
                 return xr
+            if "://" not in bare and len(path) > 1 and bare in (path, path.lstrip("/")):
+                return xr  # relative constant equal to the observed path (v2.0.0)
         elif bare in (path, path.lstrip("/")):
             return xr
     return None
@@ -735,7 +857,11 @@ def run_endpoint_extraction(
                 logger.warning("Could not read %s: %s", xref_json, exc)
 
     collected.extend(extract_endpoints_from_xrefs(xref_list))
+    known_paths = {e.get("path", "").lstrip("/") for e in collected
+                   if not any(s.startswith("traffic") for s in e.get("discovery_sources", []))}
+    collected.extend(e for e in extract_endpoints_from_network_paths(xref_list) if e.get("path", "").lstrip("/") not in known_paths)
     deduped = deduplicate_endpoints(collected)
+    deduped = correlate_relative_with_traffic(deduped)
 
     # A verb-less string hit is the same route as a Retrofit/traffic entry that knows the verb
     with_verb = {(e["domain"], e["normalized_path"]) for e in deduped if e["method"]}
@@ -757,7 +883,10 @@ def run_endpoint_extraction(
                     ep["method_confidence"] = "inferred"
                     ep["inference_evidence"] = xr.get("inference_evidence", "")
 
-        ep["is_sdk_noise"] = is_sdk_noise_endpoint(ep.get("path", ""), ep.get("domain", ""))
+        reason = noise_reason(ep.get("path", ""), ep.get("domain", ""))
+        ep["is_sdk_noise"] = bool(reason)
+        if reason:
+            ep["noise_reason"] = reason
 
     # Sort endpoints: domain, path, method
     deduped.sort(key=lambda x: (x.get("domain", ""), x.get("normalized_path", ""), x.get("method", "")))

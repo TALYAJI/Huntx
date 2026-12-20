@@ -88,12 +88,12 @@ def parse_har(
         if url:
             try:
                 parsed_u = urlparse(url)
-                host = parsed_u.netloc.split(":")[0].lower()
-                if ":" in parsed_u.netloc:
-                    try:
-                        port = int(parsed_u.netloc.split(":")[1])
-                    except ValueError:
-                        pass
+                host = (parsed_u.hostname or "").lower()
+                try:
+                    if parsed_u.port:
+                        port = parsed_u.port
+                except ValueError:
+                    pass
                 protocol = parsed_u.scheme or protocol
                 clean_path = parsed_u.path or "/"
                 raw_path = f"{clean_path}?{parsed_u.query}" if parsed_u.query else clean_path

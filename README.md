@@ -68,18 +68,33 @@ Sample printable PDF reports (OWASP AndroGoat):
   including obfuscated attribute names and split deep-link patterns.
 - **Signing.** v1, v2 and v3 scheme detection with the real X.509 certificates.
 - **Endpoints.** Retrofit annotations read directly from DEX give confirmed verbs,
-  paths and parameters. URL and path strings give candidates, and OkHttp,
+  paths and parameters. When R8 has renamed Retrofit's annotation types, HUNTX
+  recovers which renamed type stands for which verb from Retrofit's own request
+  parser in the bytecode, without a decompiler or mapping file. URL and path strings give candidates, and OkHttp,
   HttpURLConnection and Apache calls in the same method give inferred verbs.
 - **Attribution.** An endpoint is tied to a class only when that class holds the
   matching path. A shared hostname is not treated as evidence.
 - **Traffic.** Burp XML and HAR imports are merged with static findings.
   Credentials in headers, URLs and bodies are redacted before anything is stored.
 
+Fields added in 2.0.0 to each endpoint in `api/endpoints-raw.json` and the
+endpoint reports:
+
+| Field | Meaning |
+|---|---|
+| `noise_reason` | Why an endpoint was filtered: `oauth_scope`, `vocabulary_term`, `placeholder`, `web_link` or `sdk_internal`. Filtered endpoints stay in the raw output. |
+| `dynamic_route` | `true` when a Retrofit method takes its route at run time through `@Url`. |
+| `named_params` | Parameters of renamed Retrofit annotations whose kind (query, field, header) is not claimed. |
+| `embedded_credentials` | `true` when a parsed URL carried `user:password@` (see Limits). |
+
 ## Limits
 
 - Findings are leads, not vulnerabilities. Verify them by hand.
 - Routes assembled at runtime, native code and encrypted strings are not recovered.
-- Retrofit detection needs unrenamed `retrofit2.http` annotations.
+- Retrofit 2 only. A renamed verb type whose string R8 moved out of its branch
+  (such as `HEAD`) is left unmapped, and the value of a run-time `@Url` is not recovered.
+- A URL with embedded credentials found in the APK is split at the colon by the
+  string extractor, so its host is misparsed; imported traffic is not affected.
 - HUNTX lists signature schemes and signers. It does not verify signatures.
 - `exports/secrets.txt` and the reports hold secrets found in the app in clear
   text, so treat a run folder as confidential.
