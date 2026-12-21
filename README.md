@@ -3,6 +3,8 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
+**HUNTX: Host, URL and Network Tracing eXplorer**
+
 HUNTX is a passive, offline reconnaissance tool for Android apps. Give it an
 APK, XAPK or APKS file and it maps the attack surface: components, permissions,
 signers, hosts, API endpoints, and the classes that call them.
